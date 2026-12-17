@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(node -v)",
+      "PowerShell(npm -v)",
+      "PowerShell(npm install -w packages/contracts -w apps/web --include-workspace-root --no-audit --no-fund 2>&1)",
+      "PowerShell($f = \"apps/web/src/lib/demoApi.ts\"; $c = Get-Content $f -Raw; $c = $c -replace '\\\\brequire\\\\\\(s, ', 'requireCap\\(s, ' -replace 'function require\\\\\\(', 'function requireCap\\('; Set-Content $f $c -Encoding utf8 -NoNewline; \\(Select-String -Path $f -Pattern 'requireCap' | Measure-Object\\).Count)",
+      "PowerShell(npm run typecheck -w apps/web 2>&1)",
+      "PowerShell(npm run build -w apps/web 2>&1)",
+      "PowerShell(npm install --no-audit --no-fund 2>&1)",
+      "PowerShell($job = Start-Job { Set-Location \"c:\\\\Users\\\\Admin\\\\Downloads\\\\khushboo-project\\\\project\\\\leadpulse-crm\"; npm run dev:web 2>&1 }; Start-Sleep -Seconds 6; foreach \\($p in '/', '/features', '/app/pipelines', '/src/main.tsx'\\) { try { $r = Invoke-WebRequest \"http://localhost:5173$p\" -UseBasicParsing -TimeoutSec 10; \"$p -> $\\($r.StatusCode\\) \\($\\($r.Content.Length\\) bytes\\)\" } catch { \"$p -> FAILED $\\($_.Exception.Message\\)\" } }; Stop-Job $job; Remove-Job $job -Force; Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }; \"stopped\")",
+      "PowerShell(npm run typecheck -w apps/web 2>&1 | Select-String \"error TS\" | Select-Object -First 5; \"exit: $LASTEXITCODE\")",
+      "PowerShell(\\(Get-Content apps/web/src/styles/global.css -Encoding utf8 | Measure-Object -Line\\).Lines; Get-ChildItem apps/web/src/styles)",
+      "PowerShell(node \"C:\\\\Users\\\\Admin\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\s\\\\965683535252\\\\scratchpad\\\\retheme.mjs\" \"apps/web/src\")"
+    ]
+  }
+}

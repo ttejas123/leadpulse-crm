@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /app
+Disallow: /invite/
+Disallow: /reset-password
+Disallow: /verify-email
+Disallow: /onboarding
+Sitemap: https://leadpulse.example.com/sitemap.xml
