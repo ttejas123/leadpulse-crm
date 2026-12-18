@@ -8,7 +8,8 @@ export function csvCell(value: string | number | undefined): string {
 }
 
 export function downloadCsv(fileName: string, rows: (string | number | undefined)[][]) {
-  const blob = new Blob([rows.map((r) => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  // Leading BOM so Excel opens the file as UTF-8 (currency symbols and accented names stay intact).
+  const blob = new Blob(['\ufeff' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

@@ -1,5 +1,6 @@
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Req } from '@nestjs/common';
-import { can, createDealSchema, createLeadSchema, LEAD_STATUSES, LEAD_TRANSITIONS, updateLeadSchema, z, type LeadStatus } from '@leadpulse/contracts';
+import { can, createDealSchema, createLeadSchema, LEAD_STATUSES, LEAD_TRANSITIONS, noteSchema, updateLeadSchema, z, type LeadStatus } from '@leadpulse/contracts';
+import { CUSTOM_MERGE, customPatch, emailLogBody, insertNote, NOTE_COLUMNS, runAutomations, withScore, type Subject } from './workflow';
 import { DbService, type Db } from '../../common/db.service';
 import { Errors, ZodPipe } from '../../common/errors';
 import { CurrentPrincipal, RequireCap, seesAll, type AuthedRequest, type WsPrincipal } from '../../access/access';
@@ -11,12 +12,22 @@ const listQuery = z.object({
   owner: z.string().optional(),
   status: z.enum(LEAD_STATUSES).optional().or(z.literal('')),
   source: z.string().max(60).optional(),
+  score: z.enum(['hot', 'warm', 'cold']).optional().or(z.literal('')),
+  sort: z.enum(['newest', 'score']).default('newest'),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(25),
 });
 const convertBody = createDealSchema.omit({ contactId: true, ownerId: true });
 const bulkBody = z.object({ ids: z.array(z.string().uuid()).min(1).max(500), ownerId: z.string().uuid() });
-const noteBody = z.object({ body: z.string().trim().min(1, 'Write a note first').max(10_000) });
+/** Scores depend on time, so score filters/sorts are computed in memory over at most this many leads. */
+const SCORE_SCAN_LIMIT = 5000;
+const offsetCursor = (n: number) => Buffer.from(`o|${n}`).toString('base64url');
+function readOffset(c?: string) {
+  if (!c) return 0;
+  const [tag, n] = Buffer.from(c, 'base64url').toString().split('|');
+  if (tag !== 'o' || !/^\d{1,6}$/.test(n ?? '')) throw Errors.validation({ cursor: 'Invalid cursor' });
+  return Number(n);
+}
 
 @Controller('leads')
 export class LeadsController {
@@ -60,6 +71,16 @@ export class LeadsController {
       params.push(q.source);
       where += ` AND c.source = $${params.length}`;
     }
+    if (q.score || q.sort === 'score') {
+      // Same scoring function as the web app; computed in memory, paged by offset.
+      const offset = readOffset(q.cursor);
+      params.push(SCORE_SCAN_LIMIT);
+      const all = (await this.db.query(`${LEAD_SELECT} ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT $${params.length}`, params)).map(withScore);
+      const rows = q.score ? all.filter((l) => l.score?.label === q.score) : all;
+      if (q.sort === 'score') rows.sort((a, b) => (b.score?.score ?? -1) - (a.score?.score ?? -1));
+      const page = rows.slice(offset, offset + q.limit);
+      return { data: page, pageInfo: { nextCursor: offset + q.limit < rows.length ? offsetCursor(offset + q.limit) : null } };
+    }
     const [ts, cid] = decodeCursor(q.cursor);
     if (ts) {
       params.push(ts, cid);
@@ -69,13 +90,17 @@ export class LeadsController {
     const rows = await this.db.query<{ id: string; createdAt: Date }>(`${LEAD_SELECT} ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT $${params.length}`, params);
     const page = rows.slice(0, q.limit);
     const last = page[page.length - 1];
-    return { data: page, pageInfo: { nextCursor: rows.length > q.limit && last ? encodeCursor(last.createdAt, last.id) : null } };
+    return { data: page.map(withScore), pageInfo: { nextCursor: rows.length > q.limit && last ? encodeCursor(last.createdAt, last.id) : null } };
   }
 
   @Get(':id')
-  get(@CurrentPrincipal() p: WsPrincipal, @Param('id') id: string) {
+  async get(@CurrentPrincipal() p: WsPrincipal, @Param('id') id: string) {
     assertCrm(p);
-    return this.load(this.db.pool, p, id);
+    return withScore(await this.load(this.db.pool, p, id));
+  }
+
+  private subject(lead: { id: string; ownerId: string; name: string; company?: string | null }): Subject {
+    return { type: 'lead', id: lead.id, ownerId: lead.ownerId, label: `${lead.name}${lead.company ? ' · ' + lead.company : ''}`, link: `/app/leads/${lead.id}` };
   }
 
   @Post()
@@ -107,7 +132,8 @@ export class LeadsController {
       const id = l.rows[0].id;
       await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'lead.created', resourceType: 'lead', resourceId: id, summary: `Added lead ${b.name}`, link: `/app/leads/${id}`, requestId: req.requestId });
       if (b.ownerId !== p.userId) await notify(db, { workspaceId: p.workspaceId, userId: b.ownerId, kind: 'lead.assigned', title: `New lead assigned: ${b.name}`, linkPath: `/app/leads/${id}`, dedupeKey: `lead-assigned:${id}:1` });
-      return this.load(db, { ...p, canViewAllDeals: true }, id);
+      await runAutomations(db, p.workspaceId, [{ type: 'lead.created', source: b.source || undefined }], this.subject({ id, ownerId: b.ownerId, name: b.name, company: b.company }), p.userId, req.requestId);
+      return withScore(await this.load(db, { ...p, canViewAllDeals: true }, id));
     });
   }
 
@@ -126,6 +152,7 @@ export class LeadsController {
         if (!LEAD_TRANSITIONS[lead.status as LeadStatus].includes(b.status)) throw Errors.validation({ status: `A ${lead.status} lead cannot move to ${b.status}` });
         if (b.status === 'disqualified' && !b.disqualifyReason?.trim()) throw Errors.validation({ disqualifyReason: 'Give a reason for disqualifying' });
       }
+      const custom = await customPatch(db, p.workspaceId, 'lead', b.custom);
       try {
         await db.query('SAVEPOINT u');
         await db.query(
@@ -147,9 +174,10 @@ export class LeadsController {
         `UPDATE leads SET status = COALESCE($3, status), assigned_user_id = COALESCE($4, assigned_user_id),
                 next_action = COALESCE($5, next_action),
                 disqualify_reason = CASE WHEN $3 = 'disqualified' THEN $6 WHEN $3 IS NOT NULL THEN NULL ELSE disqualify_reason END,
+                custom = CASE WHEN $8::jsonb IS NULL THEN custom ELSE ${CUSTOM_MERGE('custom', '$8')} END,
                 version = version + 1, updated_at = now()
           WHERE workspace_id = $1 AND id = $2 AND version = $7`,
-        [p.workspaceId, id, b.status ?? null, b.ownerId ?? null, b.nextAction ?? null, b.disqualifyReason ?? null, b.version],
+        [p.workspaceId, id, b.status ?? null, b.ownerId ?? null, b.nextAction ?? null, b.disqualifyReason ?? null, b.version, custom ? JSON.stringify(custom) : null],
       );
       if (b.ownerId && b.ownerId !== lead.ownerId) {
         await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'lead.assigned', resourceType: 'lead', resourceId: id, summary: `Reassigned ${lead.name}`, link: `/app/leads/${id}`, requestId: req.requestId });
@@ -157,8 +185,9 @@ export class LeadsController {
       }
       if (b.status && b.status !== lead.status) {
         await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'lead.status_changed', resourceType: 'lead', resourceId: id, summary: `${lead.name}: ${lead.status} → ${b.status}`, link: `/app/leads/${id}`, requestId: req.requestId });
+        await runAutomations(db, p.workspaceId, [{ type: 'lead.status_changed', status: b.status }], this.subject({ ...lead, ownerId: b.ownerId ?? lead.ownerId }), p.userId, req.requestId);
       }
-      return this.load(db, { ...p, canViewAllDeals: true }, id);
+      return withScore(await this.load(db, { ...p, canViewAllDeals: true }, id));
     });
   }
 
@@ -207,20 +236,30 @@ export class LeadsController {
     assertCrm(p);
     await this.load(this.db.pool, p, id);
     return this.db.query(
-      `SELECT id, subject_type AS "subjectType", subject_id AS "subjectId", author_id AS "authorId", body, created_at AS "createdAt"
-         FROM notes WHERE workspace_id = $1 AND subject_type = 'lead' AND subject_id = $2 ORDER BY created_at DESC LIMIT 200`,
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE workspace_id = $1 AND subject_type = 'lead' AND subject_id = $2 ORDER BY created_at DESC LIMIT 200`,
       [p.workspaceId, id],
     );
   }
 
   @Post(':id/notes')
   @RequireCap('leads.write')
-  async addNote(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(noteBody)) b: z.infer<typeof noteBody>) {
-    await this.load(this.db.pool, p, id);
-    return this.db.one(
-      `INSERT INTO notes (workspace_id, subject_type, subject_id, author_id, body) VALUES ($1, 'lead', $2, $3, $4)
-       RETURNING id, subject_type AS "subjectType", subject_id AS "subjectId", author_id AS "authorId", body, created_at AS "createdAt"`,
-      [p.workspaceId, id, p.userId, b.body],
-    );
+  async addNote(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(noteSchema)) b: z.infer<typeof noteSchema>, @Req() req: AuthedRequest) {
+    return this.db.tx(async (db) => {
+      const lead = await this.load(db, p, id);
+      return insertNote(db, p.workspaceId, p.userId, this.subject(lead), b.body, b.mentions, req.requestId, { kind: b.kind, durationMinutes: b.durationMinutes });
+    });
+  }
+
+  /** Logs an email written from a template (sent from the user's own mail app) as a note and the last contact time. */
+  @Post(':id/emails')
+  @RequireCap('leads.write')
+  async logEmail(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(emailLogBody)) b: z.infer<typeof emailLogBody>, @Req() req: AuthedRequest) {
+    return this.db.tx(async (db) => {
+      const lead = await this.load(db, p, id);
+      const note = await insertNote(db, p.workspaceId, p.userId, this.subject(lead), `Email${b.to ? ` to ${b.to}` : ''}: “${b.subject}”`, [], req.requestId);
+      await db.query(`UPDATE contacts SET last_contacted_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2`, [p.workspaceId, lead.contactId]);
+      await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'email.logged', resourceType: 'lead', resourceId: id, summary: `Emailed ${lead.name}`, link: `/app/leads/${id}`, requestId: req.requestId });
+      return note;
+    });
   }
 }

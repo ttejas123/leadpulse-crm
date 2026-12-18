@@ -10,8 +10,14 @@ import { PageHead } from '@/app/AppShell';
 import { useDirtyGuard, usePageTitle } from '@/app/guards';
 import { useAuthed, useMembers } from '@/app/session';
 import { Avatar, Badge, Button, Dialog, EmptyState, ErrorState, Input, Select, Skeleton, Textarea, useToast } from '@/components/ui';
+import { CompanyLink } from '@/components/CompanyLink';
 import { FollowUpsPanel, NotesPanel, OwnerChip } from '../shared/SubjectPanels';
+import { AttachmentsPanel } from '../shared/AttachmentsPanel';
+import { ClientPortalPanel } from '../portal/ClientPortalPanel';
+import { CustomFieldsPanel } from '../shared/CustomFieldsPanel';
+import { EmailButton } from '../shared/EmailComposer';
 import { STATUS_TONE } from './LeadsPage';
+import { ScoreCard } from './LeadScore';
 
 export function LeadDetail() {
   const { leadId = '' } = useParams();
@@ -44,9 +50,11 @@ export function LeadDetail() {
       <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 1.1fr) minmax(0, 1fr)', alignItems: 'start' }}>
         <div className="stack">
           <LeadProfile lead={lead} canWrite={can('leads.write')} />
-          <NotesPanel subject={{ type: 'lead', id: lead.id }} canWrite={can('leads.write')} />
+          <LeadCustomFields lead={lead} />
+          <NotesPanel subject={{ type: 'lead', id: lead.id }} canWrite={can('leads.write')} ownerId={lead.ownerId} label={`${lead.name}${lead.company ? ' · ' + lead.company : ''}`} clientName={lead.name} />
         </div>
         <div className="stack">
+          <ScoreCard score={lead.score} />
           <section className="card">
             <h2 className="card-title" style={{ marginBottom: 16 }}>
               Status
@@ -64,23 +72,54 @@ export function LeadDetail() {
             )}
           </section>
           <FollowUpsPanel subject={{ type: 'lead', id: lead.id }} canWrite={can('leads.write')} />
+          <ClientPortalPanel contactId={lead.contactId} />
+          <AttachmentsPanel subject={{ type: 'lead', id: lead.id }} canWrite={can('deals.write')} />
         </div>
       </div>
     </>
   );
 }
 
+function LeadCustomFields({ lead }: { lead: Lead }) {
+  const { can } = useAuthed();
+  const qc = useQueryClient();
+  const toast = useToast();
+  return (
+    <CustomFieldsPanel
+      entity="lead"
+      values={lead.custom}
+      canWrite={can('leads.write')}
+      onSave={async (custom) => {
+        try {
+          const l = await api.updateLead(lead.id, { custom, version: lead.version });
+          qc.setQueryData(['lead', lead.id], l);
+          qc.invalidateQueries({ queryKey: ['leads'] });
+          toast('Details saved');
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409) qc.invalidateQueries({ queryKey: ['lead', lead.id] });
+          throw e;
+        }
+      }}
+    />
+  );
+}
+
 function LeadActions({ lead }: { lead: Lead }) {
   const { can } = useAuthed();
   const [convert, setConvert] = useState(false);
+  const email = <EmailButton ctx={{ subject: { type: 'lead', id: lead.id }, to: lead.email, contactName: lead.name, company: lead.company }} disabled={!lead.email} />;
   if (lead.convertedDealId)
     return (
-      <Link to={`/app/deals/${lead.convertedDealId}`} className="btn">
-        View deal
-      </Link>
+      <>
+        {can('leads.write') && email}
+        <Link to={`/app/deals/${lead.convertedDealId}`} className="btn">
+          View deal
+        </Link>
+      </>
     );
   return (
     <>
+      {can('leads.write') && email}
       {can('deals.write') && (
         <Button
           variant="primary"
@@ -150,7 +189,7 @@ function LeadProfile({ lead, canWrite }: { lead: Lead; canWrite: boolean }) {
               <div className="display" style={{ fontSize: 26 }}>
                 {lead.name}
               </div>
-              <div className="small muted">{lead.company ?? 'No company'}</div>
+              <div className="small muted">{lead.company ? <CompanyLink name={lead.company} /> : 'No company'}</div>
             </div>
           </div>
           {canWrite && (

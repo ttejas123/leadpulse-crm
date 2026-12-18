@@ -21,6 +21,10 @@ function SettingsNav() {
     { to: '/app/settings/workspace', label: 'Workspace', show: true },
     { to: '/app/settings/members', label: 'Team & roles', show: true },
     { to: '/app/settings/pipelines', label: 'Pipelines', show: can('pipelines.configure') },
+    { to: '/app/settings/fields', label: 'Custom fields', show: can('workspace.configure') },
+    { to: '/app/settings/templates', label: 'Email templates', show: can('templates.write') },
+    { to: '/app/settings/automations', label: 'Automations', show: can('workspace.configure') },
+    { to: '/app/settings/lead-form', label: 'Website form', show: can('workspace.configure') },
     { to: '/app/settings/activity', label: 'Activity', show: can('audit.view') },
   ];
   return (
@@ -36,7 +40,7 @@ function SettingsNav() {
   );
 }
 
-function SettingsFrame({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
+export function SettingsFrame({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
   usePageTitle(title);
   return (
     <>
@@ -349,6 +353,16 @@ export function MembersSettings() {
     },
   });
 
+  const accountsMut = useMutation({
+    mutationFn: ({ id, on }: { id: string; on: boolean }) => api.setAccountsTeam(id, on),
+    onSuccess: (m) => {
+      toast(m.accountsTeam ? `${m.name} can now manage payments` : `${m.name} removed from the accounts team`);
+      refresh();
+      qc.invalidateQueries({ queryKey: ['payments-list'] });
+    },
+    onError: (e) => toast(errorMessage(e), 'error'),
+  });
+
   const inviteRoles: Role[] = session.role === 'owner' ? ['manager', 'rep', 'viewer'] : ['rep', 'viewer'];
 
   return (
@@ -372,6 +386,9 @@ export function MembersSettings() {
               <tr>
                 <th scope="col">Member</th>
                 <th scope="col">Role</th>
+                <th scope="col">
+                  <span title="Can set up payment plans and record money received on won deals">Accounts team</span>
+                </th>
                 <th scope="col">Status</th>
                 <th scope="col">
                   <span className="sr-only">Actions</span>
@@ -406,6 +423,26 @@ export function MembersSettings() {
                     )}
                   </td>
                   <td>
+                    {m.role === 'owner' || m.role === 'manager' ? (
+                      <span className="xs muted">Included with role</span>
+                    ) : manage && m.status !== 'deactivated' ? (
+                      <label className="checkbox">
+                        <input
+                          type="checkbox"
+                          checked={!!m.accountsTeam}
+                          disabled={accountsMut.isPending}
+                          onChange={(e) => accountsMut.mutate({ id: m.id, on: e.target.checked })}
+                          aria-label={`${m.name} is on the accounts team`}
+                        />
+                        <span className="sm">{m.accountsTeam ? 'Yes' : 'No'}</span>
+                      </label>
+                    ) : m.accountsTeam ? (
+                      <Badge tone="info">Yes</Badge>
+                    ) : (
+                      <span className="xs muted">—</span>
+                    )}
+                  </td>
+                  <td>
                     <Badge tone={m.status === 'active' ? 'success' : m.status === 'invited' ? 'gold' : 'default'}>{m.status}</Badge>
                   </td>
                   <td style={{ textAlign: 'right' }}>
@@ -422,7 +459,8 @@ export function MembersSettings() {
         </div>
       )}
       <p className="xs muted" style={{ marginTop: 16 }}>
-        Roles are enforced by the server on every request. A workspace always keeps at least one owner.
+        Roles are enforced by the server on every request. A workspace always keeps at least one owner. The accounts team collects money on won deals:
+        they set up instalments and record payments received, and can see every won deal’s payments (a viewer on the accounts team still can’t edit leads or deals).
       </p>
 
       <Dialog

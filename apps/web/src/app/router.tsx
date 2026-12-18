@@ -13,6 +13,10 @@ import { BoardPage, PipelineIndex } from '@/features/pipeline/BoardPage';
 import { DealDetail } from '@/features/pipeline/DealDetail';
 import { FollowUpsPage } from '@/features/followups/FollowUpsPage';
 import { ImportWizard } from '@/features/imports/ImportWizard';
+import { ReportsPage } from '@/features/reports/ReportsPage';
+import { CalendarPage } from '@/features/calendar/CalendarPage';
+import { TargetsPage } from '@/features/targets/TargetsPage';
+import { CompaniesPage, CompanyDetail } from '@/features/companies/CompaniesPage';
 import {
   ActivitySettings,
   MembersSettings,
@@ -22,6 +26,14 @@ import {
   ProfileSettings,
   WorkspaceSettings,
 } from '@/features/settings/SettingsPages';
+import { AutomationsSettings, CustomFieldsSettings, LeadFormSettingsPage, TemplatesSettings } from '@/features/settings/WorkspaceTools';
+import { PublicForm } from '@/pages/PublicForm';
+import { SharedReport } from '@/pages/SharedReport';
+import { ClientPortal } from '@/pages/ClientPortal';
+import { ClientQueriesPage } from '@/features/portal/ClientPortalPanel';
+import { WorkReportPage } from '@/features/reports/WorkReportPage';
+import { PaymentsPage } from '@/features/payments/PaymentsPage';
+import { NotesPage } from '@/features/notes/NotesPage';
 
 /** Viewers are report-only; CRM record screens are for reps, managers and owners. */
 function CrmOnly() {
@@ -54,6 +66,9 @@ export const router = createBrowserRouter([
       { path: '/forgot-password', element: <ForgotPassword /> },
       { path: '/reset-password', element: <ResetPassword /> },
       { path: '/invite/:token', element: <AcceptInvite /> },
+      { path: '/f/:key', element: <PublicForm /> },
+      { path: '/r/:token', element: <SharedReport /> },
+      { path: '/portal/:token', element: <ClientPortal /> },
       { path: '/onboarding', element: <Onboarding /> },
       {
         path: '/app',
@@ -74,8 +89,17 @@ export const router = createBrowserRouter([
               { path: 'pipelines/:pipelineId', element: <BoardPage /> },
               { path: 'deals/:dealId', element: <DealDetail /> },
               { path: 'follow-ups', element: <FollowUpsPage /> },
+              { path: 'calendar', element: <CalendarPage /> },
+              { path: 'notes', element: <NotesPage /> },
+              { path: 'companies', element: <CompaniesPage /> },
+              { path: 'companies/:name', element: <CompanyDetail /> },
             ],
           },
+          { path: 'reports', element: <RequireCap cap="reports.view"><ReportsPage /></RequireCap> },
+          { path: 'reports/work', element: <RequireCap cap="reports.view"><WorkReportPage /></RequireCap> },
+          { path: 'payments', element: <PaymentsPage /> },
+          { path: 'queries', element: <ClientQueriesPage /> },
+          { path: 'targets', element: <RequireCap cap="reports.view"><TargetsPage /></RequireCap> },
           { path: 'imports/new', element: <RequireCap cap="imports.run"><ImportWizard /></RequireCap> },
           { path: 'notifications', element: <NotificationsPage /> },
           { path: 'settings', element: <Navigate to="/app/settings/profile" replace /> },
@@ -84,6 +108,10 @@ export const router = createBrowserRouter([
           { path: 'settings/workspace', element: <WorkspaceSettings /> },
           { path: 'settings/members', element: <MembersSettings /> },
           { path: 'settings/pipelines', element: <RequireCap cap="pipelines.configure"><PipelineSettings /></RequireCap> },
+          { path: 'settings/fields', element: <RequireCap cap="workspace.configure"><CustomFieldsSettings /></RequireCap> },
+          { path: 'settings/templates', element: <RequireCap cap="templates.write"><TemplatesSettings /></RequireCap> },
+          { path: 'settings/automations', element: <RequireCap cap="workspace.configure"><AutomationsSettings /></RequireCap> },
+          { path: 'settings/lead-form', element: <RequireCap cap="workspace.configure"><LeadFormSettingsPage /></RequireCap> },
           { path: 'settings/activity', element: <RequireCap cap="audit.view"><ActivitySettings /></RequireCap> },
           { path: '*', element: <NotFound /> },
         ],

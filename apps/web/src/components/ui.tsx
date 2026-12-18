@@ -195,15 +195,25 @@ export function Tabs<T extends string>({
 /* ------------------------------------------------------------------ Overlays */
 function useFocusTrap(open: boolean, onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
+  // Keep the latest onClose without re-running the effect. Callers usually pass a new function on
+  // every render (every keystroke); re-running would move focus back to the first control while typing.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
+    const onClose = () => closeRef.current();
     const prev = document.activeElement as HTMLElement | null;
     const node = ref.current;
     const focusables = () =>
       Array.from(node?.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])') ?? []).filter(
         (el) => !el.hasAttribute('disabled'),
       );
-    (focusables()[0] ?? node)?.focus();
+    // Start inside the first form field when there is one (not the close button), unless something
+    // in the panel already took focus (autoFocus).
+    if (!node?.contains(document.activeElement)) {
+      const first = focusables().find((el) => el.matches('input:not([type="hidden"]), select, textarea')) ?? focusables()[0];
+      (first ?? node)?.focus();
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -231,7 +241,7 @@ function useFocusTrap(open: boolean, onClose: () => void) {
       document.body.style.overflow = overflow;
       prev?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
   return ref;
 }
 

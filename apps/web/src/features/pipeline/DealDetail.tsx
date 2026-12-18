@@ -3,13 +3,19 @@ import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { ApiError, errorMessage } from '@/lib/errors';
-import { CURRENCIES, formatDate, formatDateTime, formatMoney, minorToMajorInput, parseMajorToMinor, relativeTime } from '@/lib/format';
+import { CURRENCIES, formatDate, formatDateTime, formatMoney, formatMoneyAsEntered, minorToMajorInput, originalAmount, parseMajorToMinor, relativeTime } from '@/lib/format';
 import type { Deal, Stage } from '@/lib/types';
 import { PageHead } from '@/app/AppShell';
 import { useDirtyGuard, usePageTitle } from '@/app/guards';
 import { useAuthed, useMembers } from '@/app/session';
 import { Badge, Button, ConfirmDialog, EmptyState, ErrorState, Input, Select, Skeleton, Textarea, useToast } from '@/components/ui';
+import { CompanyLink } from '@/components/CompanyLink';
 import { FollowUpsPanel, NotesPanel, OwnerChip } from '../shared/SubjectPanels';
+import { AttachmentsPanel } from '../shared/AttachmentsPanel';
+import { CustomFieldsPanel } from '../shared/CustomFieldsPanel';
+import { EmailButton } from '../shared/EmailComposer';
+import { PaymentsPanel } from '../payments/PaymentsPage';
+import { ClientPortalPanel } from '../portal/ClientPortalPanel';
 
 export function DealDetail() {
   const { dealId = '' } = useParams();
@@ -42,6 +48,7 @@ export function DealDetail() {
         subtitle={`${d.contactName}${d.company ? ' · ' + d.company : ''}`}
         actions={
           <>
+            {can('deals.write') && <DealEmailButton deal={d} />}
             <Badge tone={d.status === 'won' ? 'success' : d.status === 'lost' ? 'danger' : 'gold'}>{stage?.label ?? d.status}</Badge>
             <Link to={`/app/pipelines/${d.pipelineId}`} className="btn">
               View board
@@ -53,14 +60,60 @@ export function DealDetail() {
         <div className="stack">
           <DealEditor deal={d} canWrite={can('deals.write')} />
           {pipeline && <StageControl deal={d} stages={pipeline.stages} />}
-          <NotesPanel subject={{ type: 'deal', id: d.id }} canWrite={can('deals.write')} />
+          <DealCustomFields deal={d} />
+          <NotesPanel subject={{ type: 'deal', id: d.id }} canWrite={can('deals.write')} ownerId={d.ownerId} label={d.title} clientName={d.contactName} />
         </div>
         <div className="stack">
+          {d.status === 'won' && <PaymentsPanel dealId={d.id} dealTitle={d.title} />}
           <FollowUpsPanel subject={{ type: 'deal', id: d.id }} canWrite={can('deals.write')} />
+          <ClientPortalPanel contactId={d.contactId} />
+          <AttachmentsPanel subject={{ type: 'deal', id: d.id }} canWrite={can('deals.write')} />
           <History deal={d} stages={pipeline?.stages ?? []} />
         </div>
       </div>
     </>
+  );
+}
+
+function DealEmailButton({ deal }: { deal: Deal }) {
+  // The contact's email lives on the lead the deal came from, when there is one.
+  const lead = useQuery({ queryKey: ['lead', deal.leadId], queryFn: () => api.getLead(deal.leadId!), enabled: !!deal.leadId, retry: false });
+  return (
+    <EmailButton
+      ctx={{
+        subject: { type: 'deal', id: deal.id },
+        to: lead.data?.email,
+        contactName: deal.contactName,
+        company: deal.company,
+        dealTitle: deal.title,
+        // Emails always quote the real amount, never a display conversion.
+        dealAmount: formatMoneyAsEntered(deal.amountMinor, deal.currency),
+      }}
+    />
+  );
+}
+
+function DealCustomFields({ deal }: { deal: Deal }) {
+  const { can } = useAuthed();
+  const qc = useQueryClient();
+  const toast = useToast();
+  return (
+    <CustomFieldsPanel
+      entity="deal"
+      values={deal.custom}
+      canWrite={can('deals.write')}
+      onSave={async (custom) => {
+        try {
+          const d = await api.updateDeal(deal.id, { custom, version: deal.version });
+          qc.setQueryData(['deal', deal.id], d);
+          qc.invalidateQueries({ queryKey: ['board'] });
+          toast('Details saved');
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409) qc.invalidateQueries({ queryKey: ['deal', deal.id] });
+          throw e;
+        }
+      }}
+    />
   );
 }
 
@@ -119,6 +172,11 @@ function DealEditor({ deal, canWrite }: { deal: Deal; canWrite: boolean }) {
             <div className="kpi-value" style={{ color: 'var(--accent-text)', marginTop: 8 }}>
               {formatMoney(deal.amountMinor, deal.currency)}
             </div>
+            {originalAmount(deal.amountMinor, deal.currency) && (
+              <div className="xs muted" style={{ marginTop: 4 }}>
+                {originalAmount(deal.amountMinor, deal.currency)} as entered
+              </div>
+            )}
           </div>
           {canWrite && (
             <Button size="sm" onClick={() => setEditing(true)}>
@@ -130,7 +188,12 @@ function DealEditor({ deal, canWrite }: { deal: Deal; canWrite: boolean }) {
           <dt>Contact</dt>
           <dd>
             {deal.leadId ? <Link to={`/app/leads/${deal.leadId}`}>{deal.contactName}</Link> : deal.contactName}
-            {deal.company && <span className="muted"> · {deal.company}</span>}
+            {deal.company && (
+              <span className="muted">
+                {' · '}
+                <CompanyLink name={deal.company} />
+              </span>
+            )}
           </dd>
           <dt>Owner</dt>
           <dd>

@@ -4,6 +4,7 @@
  * Shared types never replace server-side validation.
  */
 import { z } from 'zod';
+import { customPatchSchema } from './features';
 
 export const ROLES = ['owner', 'manager', 'rep', 'viewer'] as const;
 export type Role = (typeof ROLES)[number];
@@ -43,7 +44,14 @@ export const CAPABILITIES = {
   'deals.reopen': ['owner', 'manager'],
   'imports.run': ['owner', 'manager', 'rep'],
   'reports.view': ['owner', 'manager', 'rep', 'viewer'],
+  'targets.manage': ['owner', 'manager'],
   'audit.view': ['owner', 'manager'],
+  /** Custom fields, automation rules and the website form are workspace configuration. */
+  'workspace.configure': ['owner', 'manager'],
+  /** Create email templates; editing someone else's needs workspace.configure. */
+  'templates.write': ['owner', 'manager', 'rep'],
+  /** Payment plans and receipts on won deals. Members on the accounts team can do this too. */
+  'payments.manage': ['owner', 'manager'],
 } as const satisfies Record<string, readonly Role[]>;
 export type Capability = keyof typeof CAPABILITIES;
 
@@ -78,6 +86,8 @@ export type CreateLeadInput = z.infer<typeof createLeadSchema>;
 
 export const updateLeadSchema = createLeadSchema.partial().extend({
   disqualifyReason: trimmed(500).optional(),
+  /** Custom field patch: value sets, null clears. Validated against the workspace's field definitions. */
+  custom: customPatchSchema.optional(),
   version: z.number().int().positive(),
 });
 export type UpdateLeadInput = z.infer<typeof updateLeadSchema>;
@@ -188,6 +198,173 @@ export function totalsByCurrency<T extends { amountMinor: number; currency: stri
   return out;
 }
 
+/* ------------------------------------------------------------------ sales targets */
+
+/** 'YYYY-MM'. Targets are per member per calendar month. */
+export const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+/** Upper bound for a monthly target, in minor units (100 million in a 2-decimal currency). */
+export const TARGET_MAX_MINOR = 10_000_000_000;
+
+export const setTargetSchema = z.object({
+  userId: z.string().min(1),
+  month: z.string().regex(MONTH_RE, 'Use the format YYYY-MM'),
+  /** null (or 0) removes the target. */
+  amountMinor: z.number().int().min(0).max(TARGET_MAX_MINOR).nullable(),
+});
+export type SetTargetInput = z.infer<typeof setTargetSchema>;
+
+/* ------------------------------------------------------------------ attachments */
+
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const ATTACHMENTS_PER_RECORD = 25;
+
+/**
+ * Allowed file types. The served Content-Type always comes from this table (by extension),
+ * never from what the uploader's browser claimed, and downloads are forced to `attachment`.
+ */
+export const ATTACHMENT_TYPES: Record<string, string> = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+export const fileExtension = (name: string) => (/\.([a-z0-9]{1,5})$/i.exec(name.trim())?.[1] ?? '').toLowerCase();
+
+/** Strips path parts, control and reserved characters; keeps the extension. Returns '' if nothing usable remains. */
+export function safeFileName(name: string): string {
+  const base = name.split(/[\\/]/).pop() ?? '';
+  // eslint-disable-next-line no-control-regex
+  const cleaned = base.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+/, '');
+  if (cleaned.length <= 200) return cleaned;
+  const ext = fileExtension(cleaned);
+  return `${cleaned.slice(0, 195 - ext.length).trim()}.${ext}`;
+}
+
+const startsWith = (b: Uint8Array, sig: number[], offset = 0) => sig.every((v, i) => b[offset + i] === v);
+
+/**
+ * Checks the first bytes match the claimed extension, so a renamed executable or HTML page
+ * cannot be uploaded as ".pdf" or ".png". Text formats must not contain NUL bytes.
+ */
+export function contentMatchesExtension(ext: string, head: Uint8Array): boolean {
+  const ZIP = [0x50, 0x4b, 0x03, 0x04];
+  const OLE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+  switch (ext) {
+    case 'pdf':
+      return startsWith(head, [0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
+    case 'png':
+      return startsWith(head, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'jpg':
+    case 'jpeg':
+      return startsWith(head, [0xff, 0xd8, 0xff]);
+    case 'gif':
+      return startsWith(head, [0x47, 0x49, 0x46, 0x38]); // GIF8
+    case 'webp':
+      return startsWith(head, [0x52, 0x49, 0x46, 0x46]) && startsWith(head, [0x57, 0x45, 0x42, 0x50], 8); // RIFF....WEBP
+    case 'docx':
+    case 'xlsx':
+    case 'pptx':
+      return startsWith(head, ZIP);
+    case 'doc':
+    case 'xls':
+    case 'ppt':
+      return startsWith(head, OLE);
+    case 'txt':
+    case 'csv':
+      return !head.slice(0, 8192).includes(0);
+    default:
+      return false;
+  }
+}
+
+/** Validates a file before upload/storage. Returns an error message, or null when acceptable. */
+export function attachmentProblem(fileName: string, sizeBytes: number, head: Uint8Array): string | null {
+  const name = safeFileName(fileName);
+  const ext = fileExtension(name);
+  if (!name || !ext) return 'The file needs a name with an extension, such as proposal.pdf.';
+  if (!ATTACHMENT_TYPES[ext]) return `.${ext} files are not allowed. Use PDF, images, Office documents, text or CSV.`;
+  if (sizeBytes <= 0) return 'The file is empty.';
+  if (sizeBytes > ATTACHMENT_MAX_BYTES) return 'Files are limited to 10 MB.';
+  if (!contentMatchesExtension(ext, head)) return `This file's contents do not look like a .${ext} file.`;
+  return null;
+}
+
+/** Companies are grouped by name, ignoring case and surrounding/repeated spaces. */
+export function companyKey(name?: string | null): string {
+  return (name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export interface CompanyRollup {
+  name: string;
+  contacts: number;
+  leads: number;
+  openDeals: number;
+  wonDeals: number;
+  openByCurrency: Record<string, number>;
+  wonByCurrency: Record<string, number>;
+  lastContactAt?: string;
+  ownerIds: string[];
+}
+
+/**
+ * Rolls leads and deals up into one summary per company. Used by both the demo store and the API,
+ * so the Companies page shows identical figures in either mode. Records without a company are skipped.
+ * The display name is the alphabetically first spelling seen, so it is stable between requests.
+ */
+export function summarizeCompanies(
+  leads: readonly { contactId: string; company?: string | null; ownerId: string; lastContactAt?: string | null }[],
+  deals: readonly { contactId: string; company?: string | null; ownerId: string; status: string; amountMinor: number; currency: string }[],
+): CompanyRollup[] {
+  const map = new Map<string, CompanyRollup & { contactSet: Set<string>; ownerSet: Set<string> }>();
+  const get = (raw?: string | null) => {
+    const key = companyKey(raw);
+    if (!key) return null;
+    const name = raw!.trim().replace(/\s+/g, ' ');
+    let c = map.get(key);
+    if (!c) {
+      c = { name, contacts: 0, leads: 0, openDeals: 0, wonDeals: 0, openByCurrency: {}, wonByCurrency: {}, ownerIds: [], contactSet: new Set(), ownerSet: new Set() };
+      map.set(key, c);
+    } else if (name < c.name) c.name = name;
+    return c;
+  };
+  for (const l of leads) {
+    const c = get(l.company);
+    if (!c) continue;
+    c.leads += 1;
+    c.contactSet.add(l.contactId);
+    c.ownerSet.add(l.ownerId);
+    const at = l.lastContactAt ? new Date(l.lastContactAt).toISOString() : undefined;
+    if (at && (!c.lastContactAt || at > c.lastContactAt)) c.lastContactAt = at;
+  }
+  for (const d of deals) {
+    const c = get(d.company);
+    if (!c) continue;
+    c.contactSet.add(d.contactId);
+    c.ownerSet.add(d.ownerId);
+    if (d.status === 'open') {
+      c.openDeals += 1;
+      c.openByCurrency[d.currency] = (c.openByCurrency[d.currency] ?? 0) + d.amountMinor;
+    } else if (d.status === 'won') {
+      c.wonDeals += 1;
+      c.wonByCurrency[d.currency] = (c.wonByCurrency[d.currency] ?? 0) + d.amountMinor;
+    }
+  }
+  return [...map.values()]
+    .map(({ contactSet, ownerSet, ...c }) => ({ ...c, contacts: contactSet.size, ownerIds: [...ownerSet].sort() }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** Map a ZodError to the API's `fields` object. */
 export function zodFieldErrors(err: z.ZodError): Record<string, string> {
   const fields: Record<string, string> = {};
@@ -200,3 +377,159 @@ export function zodFieldErrors(err: z.ZodError): Record<string, string> {
 
 export { z };
 export { parseCsv, IMPORT_FIELDS, IMPORT_MAX_ROWS, EMAIL_RE, type ImportField } from './csv';
+export {
+  MAX_MENTIONS,
+  noteSchema,
+  NOTE_KINDS,
+  NOTE_KIND_LABEL,
+  MAX_NOTE_MINUTES,
+  noteKindLabel,
+  type NoteKind,
+  canMention,
+  CUSTOM_FIELD_TYPES,
+  CUSTOM_ENTITIES,
+  MAX_CUSTOM_FIELDS,
+  CUSTOM_TEXT_MAX,
+  customFieldSchema,
+  customFieldUpdateSchema,
+  customPatchSchema,
+  cleanCustomPatch,
+  applyCustomPatch,
+  formatCustomValue,
+  templateSchema,
+  MAX_TEMPLATES,
+  TEMPLATE_VARIABLES,
+  renderTemplate,
+  MAILTO_MAX,
+  mailtoHref,
+  MAX_RULES,
+  ruleTriggerSchema,
+  ruleActionSchema,
+  ruleSchema,
+  ruleMatches,
+  rulesToRun,
+  pickRoundRobin,
+  describeTrigger,
+  describeAction,
+  automationDueAt,
+  LEAD_FORM_SOURCE,
+  leadFormSettingsSchema,
+  publicSubmissionSchema,
+  scoreLead,
+  type NoteInput,
+  type CustomFieldType,
+  type CustomEntity,
+  type CustomFieldInput,
+  type CustomFieldDef,
+  type CustomValue,
+  type CustomValues,
+  type TemplateInput,
+  type RuleTrigger,
+  type RuleAction,
+  type RuleInput,
+  type AutomationRule,
+  type AutomationEvent,
+  type LeadFormSettingsInput,
+  type LeadFormSettings,
+  type PublicLeadForm,
+  type PublicSubmission,
+  type ScoreLabel,
+  type LeadScore,
+  type ScoreInput,
+} from './features';
+
+export {
+  WORK_PERIODS,
+  WORK_PERIOD_LABEL,
+  WORK_REPORT_MAX_DAYS,
+  WORK_FREQUENCIES,
+  WORK_METRICS,
+  DEFAULT_WORK_SCHEDULE,
+  addDayKeys,
+  daysBetween,
+  dayInZone,
+  periodRange,
+  lastCompletePeriod,
+  workReportLink,
+  describeRange,
+  workScheduleSchema,
+  workReportQuerySchema,
+  buildWorkReport,
+  MAX_WORK_SHARES,
+  SHARE_EXPIRY_DAYS,
+  SHARE_TOKEN_RE,
+  workShareSchema,
+  snapshotForShare,
+  shareLink,
+  type WorkShareInput,
+  type WorkShare,
+  type SharedWorkReport,
+  type WorkPeriod,
+  type WorkFrequency,
+  type WorkSchedule,
+  type WorkMetric,
+  type WorkMetrics,
+  type WorkEvent,
+  type WorkInput,
+  type PersonWork,
+  type WorkReport,
+} from './work';
+
+export {
+  PAYMENT_METHODS,
+  PAYMENT_METHOD_LABEL,
+  MAX_INSTALLMENTS,
+  PAYMENT_DUE_SOON_DAYS,
+  installmentInputSchema,
+  paymentPlanSchema,
+  receivePaymentSchema,
+  accountsTeamSchema,
+  paymentListQuerySchema,
+  PAYMENT_STATE_LABEL,
+  addDays,
+  summarizePayments,
+  matchesPaymentFilter,
+  planProblem,
+  splitEvenly,
+  PLAN_INTERVALS,
+  scheduleDates,
+  canManagePayments,
+  type PaymentMethod,
+  type InstallmentInput,
+  type PaymentPlanInput,
+  type ReceivePaymentInput,
+  type PaymentListFilter,
+  type Installment,
+  type PaymentState,
+  type PaymentSummary,
+  type PlanInterval,
+  type PaymentRow,
+} from './payments';
+export {
+  PORTAL_TOPICS,
+  PORTAL_TOPIC_LABEL,
+  PORTAL_EXPIRY_DAYS,
+  MAX_PORTAL_LINKS_PER_CLIENT,
+  PORTAL_TOKEN_RE,
+  portalLinkSchema,
+  clientQuerySchema,
+  teamReplySchema,
+  portalQueryListSchema,
+  buildPortalView,
+  portalLink,
+  noteListQuerySchema,
+  shareNoteSchema,
+  type NoteListQuery,
+  type ShareNoteInput,
+  type PortalTopic,
+  type PortalLinkInput,
+  type ClientQueryInput,
+  type TeamReplyInput,
+  type PortalQueryFilter,
+  type PortalLink,
+  type PortalMessage,
+  type PortalQueryRow,
+  type PortalProject,
+  type ClientPortalView,
+  type PortalSource,
+} from './portal';

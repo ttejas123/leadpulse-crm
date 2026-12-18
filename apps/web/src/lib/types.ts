@@ -1,6 +1,27 @@
-import type { FollowUpStatus, ImportStatus, LeadStatus, Role, StageOutcome } from '@leadpulse/contracts';
+import type {
+  AutomationRule,
+  CustomFieldDef,
+  CustomValues,
+  FollowUpStatus,
+  ImportStatus,
+  LeadFormSettings,
+  LeadScore,
+  LeadStatus,
+  PublicLeadForm,
+  Role,
+  StageOutcome,
+} from '@leadpulse/contracts';
 
-export type { Role, LeadStatus, StageOutcome, FollowUpStatus, ImportStatus };
+export type { Role, LeadStatus, StageOutcome, FollowUpStatus, ImportStatus, AutomationRule, CustomFieldDef, CustomValues, LeadFormSettings, LeadScore, PublicLeadForm };
+
+export interface EmailTemplate {
+  id: string;
+  name: string;
+  subject: string;
+  body: string;
+  createdBy: string;
+  updatedAt: string;
+}
 
 export interface Member {
   id: string;
@@ -8,6 +29,8 @@ export interface Member {
   email: string;
   role: Role;
   status: 'active' | 'invited' | 'deactivated';
+  /** Can record payment plans and receipts on won deals (set by the owner). */
+  accountsTeam?: boolean;
 }
 
 export interface Workspace {
@@ -23,6 +46,8 @@ export interface Session {
   workspace: Workspace;
   role: Role;
   mode: 'demo' | 'api';
+  /** On the accounts team: can manage payments and sees every won deal's payments. */
+  accountsTeam?: boolean;
 }
 
 export interface Lead {
@@ -41,6 +66,10 @@ export interface Lead {
   convertedDealId?: string;
   createdAt: string;
   version: number;
+  /** Values for the workspace's custom lead fields, keyed by field id. */
+  custom?: CustomValues;
+  /** Computed on read; null for converted/disqualified leads. */
+  score?: LeadScore | null;
 }
 
 export interface Note {
@@ -50,6 +79,24 @@ export interface Note {
   authorId: string;
   body: string;
   createdAt: string;
+  /** Users tagged with @Name in the body. */
+  mentions?: string[];
+  /** Set for notes taken during a call or a meeting (absent = plain note). */
+  kind?: 'note' | 'call' | 'meeting';
+  durationMinutes?: number | null;
+  /** When (a copy of) this note was sent to the client's portal. */
+  sharedAt?: string;
+}
+
+/** A note with the client it belongs to, for the Notes page. */
+export interface NoteRow {
+  note: Note;
+  contactId: string;
+  clientName: string;
+  company?: string;
+  /** The deal title for deal notes; the client's name for lead notes. */
+  subjectLabel: string;
+  link: string;
 }
 
 export interface Stage {
@@ -83,6 +130,9 @@ export interface Deal {
   version: number;
   createdAt: string;
   updatedAt: string;
+  /** When the deal was marked won or lost; absent while open. */
+  closedAt?: string;
+  custom?: CustomValues;
 }
 
 export interface StageChange {
@@ -136,6 +186,100 @@ export interface DashboardData {
   stageFunnel: { stageId: string; label: string; count: number; byCurrency: Record<string, number> }[];
   recent: ActivityEvent[];
   generatedAt: string;
+}
+
+/**
+ * Sales reports. Every money figure is for ONE currency (`currency`): amounts in different
+ * currencies are never added together. Counts and rates are also limited to that currency's deals.
+ */
+export interface ReportsData {
+  currency: string;
+  /** Currencies that appear on deals the caller can report on. */
+  currencies: string[];
+  months: number;
+  /** Closed deals per calendar month (UTC), oldest first; always `months` entries. */
+  monthly: { month: string; wonMinor: number; wonCount: number; lostCount: number }[];
+  wonCount: number;
+  lostCount: number;
+  wonMinor: number;
+  /** won / (won + lost) for deals closed in the period; null when nothing closed. */
+  winRate: number | null;
+  avgWonMinor: number | null;
+  avgDaysToClose: number | null;
+  byOwner: { ownerId: string; name: string; wonMinor: number; wonCount: number; openMinor: number; openCount: number }[];
+  lossReasons: { reason: string; count: number }[];
+  /** Open deals by expected close month: the current month and the next two. */
+  forecast: { month: string; amountMinor: number; count: number }[];
+  /** Open deals whose expected close date has already passed. */
+  overdueClose: { amountMinor: number; count: number };
+  generatedAt: string;
+}
+
+/**
+ * A company is derived from the company name on contacts (case and surrounding spaces ignored),
+ * aggregated over the leads and deals the caller can see. There is no separate company record yet.
+ */
+export interface CompanySummary {
+  name: string;
+  contacts: number;
+  leads: number;
+  openDeals: number;
+  wonDeals: number;
+  openByCurrency: Record<string, number>;
+  wonByCurrency: Record<string, number>;
+  lastContactAt?: string;
+  ownerIds: string[];
+}
+
+export interface CompanyDetail {
+  summary: CompanySummary;
+  leads: Lead[];
+  deals: Deal[];
+}
+
+/** Calendar window: follow-ups due in the range, and open deals expected to close in it. */
+export interface CalendarData {
+  followUps: FollowUp[];
+  closings: { id: string; title: string; company?: string; expectedCloseDate: string; amountMinor: number; currency: string; ownerId: string }[];
+}
+
+export interface TargetRow {
+  userId: string;
+  name: string;
+  /** null when no target is set for the month. */
+  targetMinor: number | null;
+  /** Currency of the target (workspace default when none is set). Achieved counts only won deals in it. */
+  currency: string;
+  achievedMinor: number;
+  wonCount: number;
+  /** Deals won this month in other currencies: shown, but never added to progress. */
+  otherCurrencyWins: number;
+}
+
+export interface TargetsData {
+  month: string;
+  /** Workspace default currency; the team total covers rows in this currency only. */
+  currency: string;
+  /** Share of the month elapsed (0–1) in the workspace timezone: 1 for past months, 0 for future ones. */
+  elapsed: number;
+  rows: TargetRow[];
+  team: { targetMinor: number; achievedMinor: number; members: number };
+}
+
+export interface Attachment {
+  id: string;
+  subjectType: 'lead' | 'deal';
+  subjectId: string;
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  uploadedBy: string;
+  createdAt: string;
+}
+
+export interface SearchResults {
+  leads: { id: string; name: string; company?: string; status: LeadStatus }[];
+  deals: { id: string; title: string; company?: string; status: Deal['status']; amountMinor: number; currency: string }[];
 }
 
 export interface ImportPreviewRow {

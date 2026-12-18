@@ -20,6 +20,8 @@ export interface Principal {
   workspaceId: string | null;
   role: Role | null;
   canViewAllDeals: boolean;
+  /** On the accounts team: manages payments on won deals. */
+  accountsTeam: boolean;
 }
 
 export type AuthedRequest = Request & { principal?: Principal; requestId?: string };
@@ -117,8 +119,9 @@ export class AuthGuard implements CanActivate {
         workspace_id: string | null;
         role: Role | null;
         can_view_all_deals: boolean | null;
+        accounts_team: boolean | null;
       }>(
-        `SELECT s.id AS session_id, u.id AS user_id, m.workspace_id, m.role, m.can_view_all_deals
+        `SELECT s.id AS session_id, u.id AS user_id, m.workspace_id, m.role, m.can_view_all_deals, m.accounts_team
            FROM sessions s
            JOIN users u ON u.id = s.user_id AND u.status = 'active'
       LEFT JOIN workspace_members m ON m.user_id = u.id AND m.workspace_id = s.active_workspace_id AND m.status = 'active'
@@ -133,6 +136,7 @@ export class AuthGuard implements CanActivate {
           workspaceId: row.workspace_id,
           role: row.role,
           canViewAllDeals: !!row.can_view_all_deals,
+          accountsTeam: !!row.accounts_team,
         };
       }
     }

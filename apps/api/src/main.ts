@@ -4,7 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
-import { json } from 'express';
+import { json, raw } from 'express';
 import { AppModule } from './app.module';
 import { requestId } from './access/access';
 import { config } from './config/config';
@@ -20,6 +20,8 @@ async function bootstrap() {
   app.use(cookieParser());
   // Per-endpoint body limits: CSV preview may carry up to ~5 MB; everything else stays small.
   app.use('/api/v1/imports/preview', json({ limit: '6mb' }));
+  // Attachment uploads are raw bodies (any content type), capped at 10 MB; the controller validates them.
+  app.use(/^\/api\/v1\/(deals|leads)\/[^/]+\/attachments$/, raw({ type: () => true, limit: '10mb' }));
   app.use(json({ limit: '100kb' }));
   app.enableCors({ origin: config.corsOrigins, credentials: true });
   app.setGlobalPrefix('api/v1', { exclude: ['health/live', 'health/ready'] });

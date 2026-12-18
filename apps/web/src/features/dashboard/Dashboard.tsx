@@ -1,11 +1,13 @@
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
-import { formatDateTime, moneyLines, relativeTime } from '@/lib/format';
+import { formatDateTime, moneyLines, relativeTime, totalsNote } from '@/lib/format';
 import { PageHead } from '@/app/AppShell';
+import { QuickNoteCard } from '@/features/shared/QuickNote';
 import { usePageTitle } from '@/app/guards';
 import { useAuthed, useMembers } from '@/app/session';
 import { Avatar, EmptyState, ErrorState, Skeleton } from '@/components/ui';
+import { TargetSummaryCard } from '@/features/targets/TargetsPage';
 
 const PERIODS = [
   { v: 7, l: 'Last 7 days' },
@@ -78,13 +80,14 @@ export function Dashboard() {
         <ErrorState error={q.error} onRetry={() => q.refetch()} />
       ) : (
         <div className="stack-lg">
+          <QuickNoteCard />
           <div className="grid-4">
             <Kpi
               label="Open pipeline"
               to={crm ? pipelineHref() : undefined}
               loading={q.isLoading}
               lines={d ? moneyLines(d.openByCurrency) : []}
-              sub={d ? `${d.openCount} open deal${d.openCount === 1 ? '' : 's'} · grouped by currency` : ''}
+              sub={d ? `${d.openCount} open deal${d.openCount === 1 ? '' : 's'} · ${totalsNote()}` : ''}
             />
             <Kpi label="Open deals" to={crm ? pipelineHref() : undefined} loading={q.isLoading} lines={d ? [String(d.openCount)] : []} sub="Across all open stages" />
             <Kpi
@@ -104,13 +107,15 @@ export function Dashboard() {
             />
           </div>
 
+          <TargetSummaryCard />
+
           <div className="grid-2" style={{ gridTemplateColumns: '1.3fr 1fr' }}>
             <section className="card" aria-labelledby="funnel-h">
               <div className="row between" style={{ marginBottom: 24 }}>
                 <h2 id="funnel-h" className="card-title">
                   Deals by stage
                 </h2>
-                <span className="xs muted">Count of deals · value by currency</span>
+                <span className="xs muted">Count of deals · value {totalsNote()}</span>
               </div>
               {q.isLoading ? (
                 <div className="stack">

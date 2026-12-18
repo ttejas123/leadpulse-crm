@@ -1,10 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { createLeadSchema, LEAD_STATUSES, zodFieldErrors } from '@leadpulse/contracts';
+import { createLeadSchema, LEAD_FORM_SOURCE, LEAD_STATUSES, zodFieldErrors, type ScoreLabel } from '@leadpulse/contracts';
+import { ScoreBadge } from './LeadScore';
 import { api } from '@/lib/api';
 import { ApiError, errorMessage } from '@/lib/errors';
 import { LEAD_SOURCES, relativeTime } from '@/lib/format';
+import { exportLeads } from '@/lib/exports';
+import { ExportMenu } from '@/components/ExportMenu';
+import { CompanyLink } from '@/components/CompanyLink';
 import type { Lead, LeadStatus } from '@/lib/types';
 import { PageHead } from '@/app/AppShell';
 import { useDirtyGuard, usePageTitle } from '@/app/guards';
@@ -40,9 +44,12 @@ export function LeadsPage() {
   const ownerId = params.get('owner') ?? '';
   const status = (params.get('status') ?? '') as LeadStatus | '';
   const source = params.get('source') ?? '';
+  const score = (params.get('score') ?? '') as ScoreLabel | '';
+  const sort = params.get('sort') === 'score' ? 'score' : 'newest';
   const [drawer, setDrawer] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkOwner, setBulkOwner] = useState('');
+  const [exporting, setExporting] = useState(false);
   const canBulk = can('leads.bulkAssign');
 
   useEffect(() => {
@@ -61,16 +68,16 @@ export function LeadsPage() {
   };
 
   const list = useInfiniteQuery({
-    queryKey: ['leads', { q, ownerId, status, source }],
+    queryKey: ['leads', { q, ownerId, status, source, score, sort }],
     queryFn: ({ pageParam, signal }) => {
       void signal;
-      return api.listLeads({ q, ownerId, status, source, cursor: pageParam });
+      return api.listLeads({ q, ownerId, status, source, score, sort, cursor: pageParam });
     },
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.pageInfo.nextCursor,
   });
   const rows = list.data?.pages.flatMap((p) => p.data) ?? [];
-  const filtered = !!(q || ownerId || status || source);
+  const filtered = !!(q || ownerId || status || source || score);
 
   const bulk = useMutation({
     mutationFn: () => api.bulkAssignLeads([...selected], bulkOwner),
@@ -98,6 +105,22 @@ export function LeadsPage() {
         subtitle={session.role === 'rep' ? 'Leads assigned to you.' : 'Every prospect across the team.'}
         actions={
           <>
+            <ExportMenu
+              loading={exporting}
+              disabled={rows.length === 0}
+              title={filtered ? 'Download the leads matching your filters' : 'Download all your leads'}
+              onExport={async (format) => {
+                setExporting(true);
+                try {
+                  const n = await exportLeads({ q, ownerId, status, source, score, sort }, (id) => byId(id)?.name, format);
+                  toast(`Exported ${n} lead${n === 1 ? '' : 's'}`);
+                } catch (e) {
+                  toast(errorMessage(e), 'error');
+                } finally {
+                  setExporting(false);
+                }
+              }}
+            />
             {can('imports.run') && (
               <Link to="/app/imports/new" className="btn">
                 Import CSV
@@ -136,9 +159,19 @@ export function LeadsPage() {
         </select>
         <select className="select" style={{ width: 150 }} aria-label="Source" value={source} onChange={(e) => setParam('source', e.target.value)}>
           <option value="">All sources</option>
-          {LEAD_SOURCES.map((s) => (
+          {[...LEAD_SOURCES, LEAD_FORM_SOURCE].map((s) => (
             <option key={s}>{s}</option>
           ))}
+        </select>
+        <select className="select" style={{ width: 140 }} aria-label="Lead score" value={score} onChange={(e) => setParam('score', e.target.value)}>
+          <option value="">Any score</option>
+          <option value="hot">Hot</option>
+          <option value="warm">Warm</option>
+          <option value="cold">Cold</option>
+        </select>
+        <select className="select" style={{ width: 160 }} aria-label="Sort by" value={sort} onChange={(e) => setParam('sort', e.target.value === 'score' ? 'score' : '')}>
+          <option value="newest">Newest first</option>
+          <option value="score">Hottest first</option>
         </select>
         {filtered && (
           <Button
@@ -219,6 +252,7 @@ export function LeadsPage() {
                     </th>
                   )}
                   <th scope="col">Name</th>
+                  <th scope="col">Score</th>
                   <th scope="col">Company</th>
                   <th scope="col">Email</th>
                   <th scope="col">Source</th>
@@ -243,7 +277,12 @@ export function LeadsPage() {
                           {l.name}
                         </Link>
                       </td>
-                      <td>{l.company ?? '—'}</td>
+                      <td>
+                        <ScoreBadge score={l.score} />
+                      </td>
+                      <td>
+                        <CompanyLink name={l.company} />
+                      </td>
                       <td className="muted">{l.email ?? '—'}</td>
                       <td>{l.source ?? '—'}</td>
                       <td>
@@ -274,7 +313,10 @@ export function LeadsPage() {
               <Link key={l.id} to={`/app/leads/${l.id}`} className="card" style={{ padding: 16, color: 'inherit' }}>
                 <div className="row between">
                   <strong>{l.name}</strong>
-                  <Badge tone={STATUS_TONE[l.status]}>{l.status}</Badge>
+                  <span className="row" style={{ gap: 6 }}>
+                    <ScoreBadge score={l.score} />
+                    <Badge tone={STATUS_TONE[l.status]}>{l.status}</Badge>
+                  </span>
                 </div>
                 <div className="small muted">{l.company ?? '—'}</div>
                 <div className="xs muted" style={{ marginTop: 8 }}>

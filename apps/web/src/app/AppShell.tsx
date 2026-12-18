@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Role } from '@leadpulse/contracts';
+import { canManagePayments, type Role } from '@leadpulse/contracts';
 import { api } from '@/lib/api';
 import { resetDemo } from '@/lib/demoApi';
 import { Icon, LogoMark, type IconName } from '@/components/Icon';
 import { Avatar, Badge, useToast } from '@/components/ui';
 import { ThemeToggle } from '@/components/ThemeToggle';
+import { CommandPalette } from '@/components/CommandPalette';
+import { CurrencySwitcher } from '@/components/CurrencySwitcher';
+import { useDisplayCurrency } from '@/lib/currency';
+import { QuickNoteButton, QuickNoteProvider } from '@/features/shared/QuickNote';
 import { ROLE_LABEL, useAuthed } from './session';
 
 interface NavItem {
@@ -33,6 +37,18 @@ const CRUMB_LABELS: Record<string, string> = {
   activity: 'Activity',
   preferences: 'Preferences',
   notifications: 'Notifications',
+  reports: 'Reports',
+  work: 'Work reports',
+  payments: 'Payments',
+  queries: 'Client queries',
+  notes: 'Notes',
+  calendar: 'Calendar',
+  targets: 'Targets',
+  fields: 'Custom fields',
+  templates: 'Email templates',
+  automations: 'Automations',
+  'lead-form': 'Website form',
+  companies: 'Companies',
 };
 
 function Breadcrumbs() {
@@ -80,6 +96,7 @@ export function AppShell() {
   const [drawer, setDrawer] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [wsOpen, setWsOpen] = useState(false);
+  const { country: displayCountry } = useDisplayCurrency();
   const profileRef = useClickAway(profileOpen, () => setProfileOpen(false));
   const wsRef = useClickAway(wsOpen, () => setWsOpen(false));
 
@@ -96,6 +113,11 @@ export function AppShell() {
 
   const firstPipeline = pipelines.data?.[0]?.id;
   const crm = session.role !== 'viewer';
+  const collects = canManagePayments({ role: session.role, accountsTeam: session.accountsTeam });
+  const payments = useQuery({ queryKey: ['payments-list'], queryFn: () => api.listPayments('all'), enabled: collects, staleTime: 60_000 });
+  const overduePayments = (payments.data ?? []).filter((r) => r.summary.state === 'overdue').length;
+  const answersQueries = crm || collects;
+  const queries = useQuery({ queryKey: ['client-queries', 'open'], queryFn: () => api.listClientQueries('open'), enabled: answersQueries, refetchInterval: 60_000 });
 
   const items: { label: string; items: NavItem[] }[] = [
     {
@@ -103,8 +125,16 @@ export function AppShell() {
       items: [
         { to: '/app/dashboard', label: 'Dashboard', icon: 'dashboard', show: true },
         { to: '/app/leads', label: 'Contacts & leads', icon: 'leads', show: crm },
+        { to: '/app/notes', label: 'Notes', icon: 'pen', show: crm },
+        { to: '/app/companies', label: 'Companies', icon: 'building', show: crm },
         { to: firstPipeline ? `/app/pipelines/${firstPipeline}` : '/app/pipelines', label: 'Deals board', icon: 'board', show: crm },
         { to: '/app/follow-ups', label: 'Follow-ups', icon: 'clock', show: crm, badge: overdue.data?.length || undefined },
+        { to: '/app/calendar', label: 'Calendar', icon: 'calendar', show: crm },
+        { to: '/app/payments', label: 'Payments', icon: 'wallet', show: collects || session.role === 'rep', badge: overduePayments || undefined },
+        { to: '/app/queries', label: 'Client queries', icon: 'chat', show: answersQueries, badge: queries.data?.length || undefined },
+        { to: '/app/reports', label: 'Reports', icon: 'chart', show: can('reports.view') },
+        { to: '/app/reports/work', label: 'Work reports', icon: 'activity', show: can('reports.view') },
+        { to: '/app/targets', label: 'Targets', icon: 'target', show: can('reports.view') },
         { to: '/app/imports/new', label: 'Import CSV', icon: 'upload', show: can('imports.run') },
       ],
     },
@@ -113,12 +143,28 @@ export function AppShell() {
       items: [
         { to: '/app/notifications', label: 'Notifications', icon: 'bell', show: true, badge: unread || undefined },
         { to: '/app/settings/pipelines', label: 'Pipelines', icon: 'list', show: can('pipelines.configure') },
+        { to: '/app/settings/automations', label: 'Automations', icon: 'pulse', show: can('workspace.configure') },
         { to: '/app/settings/members', label: 'Team & roles', icon: 'users', show: true },
         { to: '/app/settings/activity', label: 'Activity log', icon: 'activity', show: can('audit.view') },
         { to: '/app/settings/workspace', label: 'Settings', icon: 'settings', show: true },
       ],
     },
   ];
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+  useEffect(() => setSearchOpen(false), [loc.pathname]);
+  const paletteLinks = items.flatMap((g) => g.items.filter((i) => i.show).map((i) => ({ label: i.label, to: i.to, icon: i.icon })));
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
   async function switchRole(role: Role) {
     const s = await api.signInDemo(role);
@@ -129,7 +175,7 @@ export function AppShell() {
   }
 
   return (
-    <>
+    <QuickNoteProvider key={session.user.id} userId={session.user.id} enabled={can('leads.write')}>
       <a className="skip-link" href="#main">
         Skip to content
       </a>
@@ -155,7 +201,7 @@ export function AppShell() {
         {drawer && <div className="overlay" style={{ zIndex: 110 }} onClick={() => setDrawer(false)} />}
         <aside className={`sidebar ${drawer ? 'open' : ''}`} aria-label="Workspace navigation">
           <Link to="/app/dashboard" className="logo" style={{ padding: '0 8px' }}>
-            <LogoMark size={28} />
+            <LogoMark size={20} />
             LeadPulse
           </Link>
 
@@ -204,7 +250,7 @@ export function AppShell() {
               {group.items
                 .filter((i) => i.show)
                 .map((i) => (
-                  <NavLink key={i.label} to={i.to} className={({ isActive }) => `side-link ${isActive ? 'active' : ''}`}>
+                  <NavLink key={i.label} to={i.to} end={i.to === '/app/reports'} className={({ isActive }) => `side-link ${isActive ? 'active' : ''}`}>
                     <Icon name={i.icon} />
                     {i.label}
                     {i.badge ? (
@@ -234,7 +280,14 @@ export function AppShell() {
             </button>
             <Breadcrumbs />
             <div className="grow" />
+            <button type="button" className="search-trigger" onClick={() => setSearchOpen(true)} aria-label="Search" aria-keyshortcuts="Control+K Meta+K">
+              <Icon name="search" size={15} />
+              <span className="label-text">{crm ? 'Search leads, deals, companies…' : 'Jump to…'}</span>
+              <kbd>{isMac ? '⌘K' : 'Ctrl K'}</kbd>
+            </button>
+            <QuickNoteButton />
             <ThemeToggle />
+            <CurrencySwitcher />
             <Link to="/app/notifications" className="btn btn-ghost btn-icon" aria-label={`Notifications, ${unread} unread`} style={{ position: 'relative' }}>
               <Icon name="bell" />
               {unread > 0 && (
@@ -279,11 +332,13 @@ export function AppShell() {
             </div>
           </header>
           <main id="main" className="app-content" tabIndex={-1}>
-            <Outlet />
+            {/* Re-render the page when the display currency changes, so every amount updates at once. */}
+            <Outlet key={displayCountry || 'as-entered'} />
           </main>
         </div>
       </div>
-    </>
+      <CommandPalette open={searchOpen} onClose={() => setSearchOpen(false)} links={paletteLinks} searchRecords={crm} />
+    </QuickNoteProvider>
   );
 }
 

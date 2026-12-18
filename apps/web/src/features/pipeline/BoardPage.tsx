@@ -6,6 +6,8 @@ import { api } from '@/lib/api';
 import { ApiError, errorMessage } from '@/lib/errors';
 import { CURRENCIES, formatDate, formatMoney, moneyLines, parseMajorToMinor } from '@/lib/format';
 import type { Deal, Pipeline, Stage } from '@/lib/types';
+import { exportDeals } from '@/lib/exports';
+import { ExportMenu } from '@/components/ExportMenu';
 import { PageHead } from '@/app/AppShell';
 import { usePageTitle } from '@/app/guards';
 import { useAuthed, useMembers } from '@/app/session';
@@ -29,9 +31,10 @@ type PendingMove = { deal: Deal; to: Stage };
 export function BoardPage() {
   const { pipelineId = '' } = useParams();
   const { session, can } = useAuthed();
-  const { assignable, byId } = useMembers();
+  const { assignable, byId, members } = useMembers();
   const [params, setParams] = useSearchParams();
   const ownerId = params.get('owner') ?? '';
+  const [exporting, setExporting] = useState(false);
   const view = params.get('view') === 'list' ? 'list' : 'board';
   const qc = useQueryClient();
   const toast = useToast();
@@ -193,6 +196,22 @@ export function BoardPage() {
                 List
               </Button>
             </div>
+            <ExportMenu
+              loading={exporting}
+              disabled={!board.data || board.data.deals.length === 0}
+              title="Download these deals"
+              onExport={async (format) => {
+                setExporting(true);
+                try {
+                  const n = await exportDeals(pipelineId, ownerId || undefined, members, format);
+                  toast(`Exported ${n} deal${n === 1 ? '' : 's'}`);
+                } catch (e) {
+                  toast(errorMessage(e), 'error');
+                } finally {
+                  setExporting(false);
+                }
+              }}
+            />
             {can('deals.write') && (
               <Button variant="primary" icon="plus" onClick={() => setAddOpen(true)}>
                 Add deal

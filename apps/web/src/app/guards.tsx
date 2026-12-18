@@ -8,7 +8,7 @@ export function FullPageLoader() {
   return (
     <div className="error-page" aria-busy="true">
       <div className="stack" style={{ alignItems: 'center' }}>
-        <LogoMark size={48} />
+        <LogoMark size={32} />
         <span className="eyebrow">Loading your workspace</span>
       </div>
     </div>

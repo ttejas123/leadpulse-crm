@@ -6,7 +6,8 @@ import type { Db } from '../common/db.service';
  */
 export async function audit(
   db: Db,
-  e: { workspaceId: string; actorId: string; action: string; resourceType: string; resourceId?: string; summary: string; link?: string; requestId?: string },
+  /** actorId null = done by the system (website form, automation started by the form). */
+  e: { workspaceId: string; actorId: string | null; action: string; resourceType: string; resourceId?: string; summary: string; link?: string; requestId?: string },
 ) {
   await db.query(
     `INSERT INTO audit_events (workspace_id, actor_id, action, resource_type, resource_id, request_id, metadata)

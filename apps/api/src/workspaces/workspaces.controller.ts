@@ -1,5 +1,5 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Req } from '@nestjs/common';
-import { ROLES, workspaceSchema, z, type Role } from '@leadpulse/contracts';
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req } from '@nestjs/common';
+import { accountsTeamSchema, ROLES, workspaceSchema, z, type Role } from '@leadpulse/contracts';
 import { DbService } from '../common/db.service';
 import { Errors, ZodPipe } from '../common/errors';
 import { CurrentPrincipal, newToken, NoWorkspace, RequireCap, sha256, type AuthedRequest, type Principal, type WsPrincipal } from '../access/access';
@@ -91,10 +91,10 @@ export class WorkspacesController {
   members(@CurrentPrincipal() p: WsPrincipal, @Param('id') id?: string) {
     const wsId = this.scope(p, id);
     return this.db.query(
-      `SELECT u.id, u.display_name AS name, u.email, m.role, m.status
+      `SELECT u.id, u.display_name AS name, u.email, m.role, m.status, m.accounts_team AS "accountsTeam"
          FROM workspace_members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = $1
        UNION ALL
-       SELECT i.id, split_part(i.email::text, '@', 1), i.email, i.role, 'invited'
+       SELECT i.id, split_part(i.email::text, '@', 1), i.email, i.role, 'invited', false
          FROM invitations i WHERE i.workspace_id = $1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()
        ORDER BY 2`,
       [wsId],
@@ -172,10 +172,42 @@ export class WorkspacesController {
       const r = await db.query(
         `UPDATE workspace_members m SET role = $3, can_view_all_deals = ($3 IN ('owner','manager')), updated_at = now()
            FROM users u WHERE u.id = m.user_id AND m.workspace_id = $1 AND m.user_id = $2
-         RETURNING u.id, u.display_name AS name, u.email, m.role, m.status`,
+         RETURNING u.id, u.display_name AS name, u.email, m.role, m.status, m.accounts_team AS "accountsTeam"`,
         [wsId, userId, body.role],
       );
       await audit(db, { workspaceId: wsId, actorId: p.userId, action: 'member.role_changed', resourceType: 'member', resourceId: userId, summary: `Changed role to ${body.role}`, requestId: req.requestId });
+      return r.rows[0];
+    });
+  }
+
+  /** Owner only: put a member on (or take them off) the accounts team, which manages payments. */
+  @Put(['workspace/members/:userId/accounts-team', 'workspaces/:id/members/:userId/accounts-team'])
+  @RequireCap('members.manage')
+  async accountsTeam(
+    @CurrentPrincipal() p: WsPrincipal,
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Body(new ZodPipe(accountsTeamSchema)) body: z.infer<typeof accountsTeamSchema>,
+    @Req() req: AuthedRequest,
+    @Param('id') id?: string,
+  ) {
+    const wsId = this.scope(p, id);
+    return this.db.tx(async (db) => {
+      const r = await db.query(
+        `UPDATE workspace_members m SET accounts_team = $3, updated_at = now()
+           FROM users u WHERE u.id = m.user_id AND m.workspace_id = $1 AND m.user_id = $2 AND m.status <> 'deactivated'
+         RETURNING u.id, u.display_name AS name, u.email, m.role, m.status, m.accounts_team AS "accountsTeam"`,
+        [wsId, userId, body.accountsTeam],
+      );
+      if (!r.rows.length) throw Errors.notFound();
+      await audit(db, {
+        workspaceId: wsId,
+        actorId: p.userId,
+        action: 'member.accounts_team',
+        resourceType: 'member',
+        resourceId: userId,
+        summary: body.accountsTeam ? 'Added a member to the accounts team' : 'Removed a member from the accounts team',
+        requestId: req.requestId,
+      });
       return r.rows[0];
     });
   }

@@ -130,7 +130,8 @@ export function Login() {
             ))}
           </div>
           <p className="xs muted" style={{ margin: 0 }}>
-            Or sign in above with a demo email such as <span className="mono">jordan@northwind.example.com</span> and the password <span className="mono">LeadPulse-demo-2026</span>.
+            Or sign in above with a demo email such as <span className="mono">jordan@northwind.example.com</span> (or <span className="mono">accounts@example.com</span> for the accounts team) and the password{' '}
+            <span className="mono">LeadPulse-demo-2026</span>.
           </p>
         </>
       )}

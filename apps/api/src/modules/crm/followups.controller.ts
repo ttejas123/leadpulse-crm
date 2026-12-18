@@ -11,7 +11,12 @@ const scopeQuery = z.object({
   dealId: z.string().optional(),
   leadId: z.string().optional(),
 });
-const actionBody = z.discriminatedUnion('type', [
+const calendarQuery = z.object({
+  from: z.string().datetime({ offset: true }),
+  to: z.string().datetime({ offset: true }),
+  owner: z.string().optional(),
+});
+const actionBody =z.discriminatedUnion('type', [
   z.object({ type: z.literal('complete') }),
   z.object({ type: z.literal('snooze'), minutes: z.number().int().min(5).max(60 * 24 * 30) }),
   z.object({ type: z.literal('reschedule'), dueAt: z.string().datetime({ offset: true }) }),
@@ -68,6 +73,36 @@ export class FollowUpsController {
       }[q.scope];
     }
     return this.db.query(`${FU_SELECT} ${where} ORDER BY f.due_at ${q.scope === 'done' ? 'DESC' : 'ASC'} LIMIT 500`, params);
+  }
+
+  /** Calendar window: follow-ups due in [from, to) plus open deals expected to close in that span (≤ 62 days). */
+  @Get('calendar')
+  async calendar(@CurrentPrincipal() p: WsPrincipal, @Query(new ZodPipe(calendarQuery)) q: z.infer<typeof calendarQuery>) {
+    assertCrm(p);
+    const from = new Date(q.from);
+    const to = new Date(q.to);
+    if (to <= from) throw Errors.validation({ to: 'Choose a valid date range' });
+    if (to.getTime() - from.getTime() > 62 * 86_400_000) throw Errors.validation({ to: 'The calendar range is limited to 62 days' });
+    // Reps: their own items only. Leaders may narrow to one person.
+    const who = seesAll(p) ? (q.owner && isUuid(q.owner) ? q.owner : null) : p.userId;
+    const [followUps, closings] = await Promise.all([
+      this.db.query(
+        `${FU_SELECT} WHERE f.workspace_id = $1 AND f.status IN ('scheduled','snoozed','completed')
+            AND f.due_at >= $2 AND f.due_at < $3 AND ($4::uuid IS NULL OR f.assignee_id = $4)
+          ORDER BY f.due_at LIMIT 1000`,
+        [p.workspaceId, from.toISOString(), to.toISOString(), who],
+      ),
+      this.db.query(
+        `SELECT d.id, d.title, c.company, to_char(d.expected_close_date, 'YYYY-MM-DD') AS "expectedCloseDate",
+                d.amount_minor::float8 AS "amountMinor", d.currency, d.owner_id AS "ownerId"
+           FROM deals d JOIN contacts c ON c.id = d.contact_id AND c.workspace_id = d.workspace_id
+          WHERE d.workspace_id = $1 AND d.status = 'open'
+            AND d.expected_close_date BETWEEN $2::date AND $3::date AND ($4::uuid IS NULL OR d.owner_id = $4)
+          ORDER BY d.expected_close_date, d.title LIMIT 500`,
+        [p.workspaceId, q.from.slice(0, 10), q.to.slice(0, 10), who],
+      ),
+    ]);
+    return { followUps, closings };
   }
 
   @Post(['deals/:id/follow-ups', 'leads/:id/follow-ups'])

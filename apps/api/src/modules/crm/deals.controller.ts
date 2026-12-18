@@ -1,10 +1,12 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req } from '@nestjs/common';
-import { can, createDealSchema, currencyCode, isoDate, moveDealSchema, STAGE_OUTCOMES, z } from '@leadpulse/contracts';
+import { can, createDealSchema, currencyCode, customPatchSchema, isoDate, moveDealSchema, noteSchema, STAGE_OUTCOMES, z, type AutomationEvent } from '@leadpulse/contracts';
+import { CUSTOM_MERGE, customPatch, emailLogBody, insertNote, NOTE_COLUMNS, runAutomations, type Subject } from './workflow';
 import { DbService, type Db } from '../../common/db.service';
 import { Errors, ZodPipe } from '../../common/errors';
 import { CurrentPrincipal, RequireCap, seesAll, type AuthedRequest, type WsPrincipal } from '../../access/access';
 import { audit, notify } from '../../audit/audit';
 import { assertCrm, DEAL_SELECT, isUuid } from './shared';
+import { announceWonForPayments } from './payments.controller';
 
 const dealPatch = z.object({
   title: z.string().trim().min(1).max(200).optional(),
@@ -12,6 +14,7 @@ const dealPatch = z.object({
   currency: currencyCode.optional(),
   expectedCloseDate: isoDate.nullable().optional(),
   ownerId: z.string().uuid().optional(),
+  custom: customPatchSchema.optional(),
   version: z.number().int().positive(),
 });
 const pipelineBody = z.object({
@@ -23,7 +26,7 @@ const pipelineBody = z.object({
     .max(20)
     .refine((s) => s.some((x) => x.outcome === 'open'), 'Add at least one open stage'),
 });
-const noteBody = z.object({ body: z.string().trim().min(1, 'Write a note first').max(10_000) });
+const subjectOf = (d: { id: string; ownerId: string; title: string }): Subject => ({ type: 'deal', id: d.id, ownerId: d.ownerId, label: d.title, link: `/app/deals/${d.id}` });
 
 @Controller()
 export class DealsController {
@@ -147,12 +150,21 @@ export class DealsController {
       const deal = await this.load(db, p, id, true);
       if (b.version !== deal.version) throw Errors.conflict('This deal was changed elsewhere. Reload to see the latest version.');
       if (b.ownerId && b.ownerId !== deal.ownerId && !can(p.role, 'leads.assign')) throw Errors.forbidden('Only managers can reassign deals.');
+      if (b.amountMinor !== undefined || (b.currency !== undefined && b.currency !== deal.currency)) {
+        // Payments are in the deal's currency and cannot exceed its value.
+        const pay = (await db.query<{ n: number; received: number }>(`SELECT count(*)::int AS n, COALESCE(sum(amount_minor) FILTER (WHERE status = 'received'), 0)::float8 AS received FROM deal_payments WHERE deal_id = $1`, [id])).rows[0];
+        if (pay.n && b.currency !== undefined && b.currency !== deal.currency) throw Errors.validation({ currency: 'This deal has payments recorded, so its currency cannot change' });
+        if (b.amountMinor !== undefined && b.amountMinor < pay.received) throw Errors.validation({ amountMinor: 'Amount cannot be less than the payments already received' });
+      }
+      const custom = await customPatch(db, p.workspaceId, 'deal', b.custom);
       await db.query(
         `UPDATE deals SET title = COALESCE($3, title), amount_minor = COALESCE($4, amount_minor), currency = COALESCE($5, currency),
                 expected_close_date = CASE WHEN $6::boolean THEN $7::date ELSE expected_close_date END,
-                owner_id = COALESCE($8, owner_id), version = version + 1, updated_at = now()
+                owner_id = COALESCE($8, owner_id),
+                custom = CASE WHEN $10::jsonb IS NULL THEN custom ELSE ${CUSTOM_MERGE('custom', '$10')} END,
+                version = version + 1, updated_at = now()
           WHERE workspace_id = $1 AND id = $2 AND version = $9`,
-        [p.workspaceId, id, b.title ?? null, b.amountMinor ?? null, b.currency ?? null, b.expectedCloseDate !== undefined, b.expectedCloseDate ?? null, b.ownerId ?? null, b.version],
+        [p.workspaceId, id, b.title ?? null, b.amountMinor ?? null, b.currency ?? null, b.expectedCloseDate !== undefined, b.expectedCloseDate ?? null, b.ownerId ?? null, b.version, custom ? JSON.stringify(custom) : null],
       );
       await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'deal.updated', resourceType: 'deal', resourceId: id, summary: `Updated deal ${deal.title}`, link: `/app/deals/${id}`, requestId: req.requestId });
       return this.load(db, { ...p, canViewAllDeals: true }, id);
@@ -177,6 +189,10 @@ export class DealsController {
       const from = stages.find((s) => s.id === deal.stageId)!;
       if (from.outcome !== 'open' && !can(p.role, 'deals.reopen')) throw Errors.forbidden('Only managers can reopen a closed deal.');
       if (to.outcome === 'lost' && !b.lossReason?.trim()) throw Errors.validation({ lossReason: 'A loss reason is required' });
+      if (from.outcome === 'won' && to.outcome !== 'won') {
+        const paid = await db.query(`SELECT 1 FROM deal_payments WHERE deal_id = $1 AND status = 'received' LIMIT 1`, [id]);
+        if (paid.rows.length) throw Errors.conflict('This deal has payments received. Mark them as not received on the Payments section before reopening it.');
+      }
       const status = to.outcome === 'open' ? 'open' : to.outcome;
       const upd = await db.query<{ version: number }>(
         `UPDATE deals SET stage_id = $3, status = $4, loss_reason = $5,
@@ -196,7 +212,12 @@ export class DealsController {
         for (const l of leaders.rows) {
           await notify(db, { workspaceId: p.workspaceId, userId: l.user_id, kind: 'deal.won', title: `${deal.title} was marked won`, linkPath: `/app/deals/${id}`, dedupeKey: `won:${id}:${upd.rows[0].version}` });
         }
+        await announceWonForPayments(db, p.workspaceId, p.userId, { id, title: deal.title, amountMinor: deal.amountMinor, currency: deal.currency, version: upd.rows[0].version });
       }
+      const events: AutomationEvent[] = [{ type: 'deal.stage_entered', stageId: to.id }];
+      if (status === 'won') events.push({ type: 'deal.won' });
+      if (status === 'lost') events.push({ type: 'deal.lost' });
+      await runAutomations(db, p.workspaceId, events, subjectOf(deal), p.userId, req.requestId);
       return this.load(db, { ...p, canViewAllDeals: true }, id);
     });
   }
@@ -218,20 +239,29 @@ export class DealsController {
     assertCrm(p);
     await this.load(this.db.pool, p, id);
     return this.db.query(
-      `SELECT id, subject_type AS "subjectType", subject_id AS "subjectId", author_id AS "authorId", body, created_at AS "createdAt"
-         FROM notes WHERE workspace_id = $1 AND subject_type = 'deal' AND subject_id = $2 ORDER BY created_at DESC LIMIT 200`,
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE workspace_id = $1 AND subject_type = 'deal' AND subject_id = $2 ORDER BY created_at DESC LIMIT 200`,
       [p.workspaceId, id],
     );
   }
 
   @Post('deals/:id/notes')
   @RequireCap('deals.write')
-  async addNote(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(noteBody)) b: z.infer<typeof noteBody>) {
-    await this.load(this.db.pool, p, id);
-    return this.db.one(
-      `INSERT INTO notes (workspace_id, subject_type, subject_id, author_id, body) VALUES ($1, 'deal', $2, $3, $4)
-       RETURNING id, subject_type AS "subjectType", subject_id AS "subjectId", author_id AS "authorId", body, created_at AS "createdAt"`,
-      [p.workspaceId, id, p.userId, b.body],
-    );
+  async addNote(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(noteSchema)) b: z.infer<typeof noteSchema>, @Req() req: AuthedRequest) {
+    return this.db.tx(async (db) => {
+      const deal = await this.load(db, p, id);
+      return insertNote(db, p.workspaceId, p.userId, subjectOf(deal), b.body, b.mentions, req.requestId, { kind: b.kind, durationMinutes: b.durationMinutes });
+    });
+  }
+
+  @Post('deals/:id/emails')
+  @RequireCap('deals.write')
+  async logEmail(@CurrentPrincipal() p: WsPrincipal, @Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(emailLogBody)) b: z.infer<typeof emailLogBody>, @Req() req: AuthedRequest) {
+    return this.db.tx(async (db) => {
+      const deal = await this.load(db, p, id);
+      const note = await insertNote(db, p.workspaceId, p.userId, subjectOf(deal), `Email${b.to ? ` to ${b.to}` : ''}: “${b.subject}”`, [], req.requestId);
+      await db.query(`UPDATE contacts SET last_contacted_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2`, [p.workspaceId, deal.contactId]);
+      await audit(db, { workspaceId: p.workspaceId, actorId: p.userId, action: 'email.logged', resourceType: 'deal', resourceId: id, summary: `Emailed about ${deal.title}`, link: `/app/deals/${id}`, requestId: req.requestId });
+      return note;
+    });
   }
 }
